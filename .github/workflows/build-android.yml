@@ -1,0 +1,186 @@
+name: Build & Publish Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'یادداشت تغییرات این نسخه (اختیاری)'
+        required: false
+        default: ''
+      api_base_url:
+        description: 'Default Server Origin baked into APK'
+        required: false
+        default: 'https://crm.example.com'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Read version from frontend/src/version.js
+        id: ver
+        run: |
+          VERSION_NAME=$(node -e "const s=require('fs').readFileSync('frontend/src/version.js','utf8'); console.log(s.match(/APP_VERSION\s*=\s*'([^']+)'/)[1]);")
+          VERSION_CODE=$(node -e "const s=require('fs').readFileSync('frontend/src/version.js','utf8'); console.log(s.match(/APP_VERSION_CODE\s*=\s*(\d+)/)[1]);")
+          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Building BlackBook CRM Android v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci || npm install --no-audit --no-fund
+
+      - name: Build web bundle for Capacitor
+        working-directory: frontend
+        env:
+          API_ORIGIN: ${{ inputs.api_base_url || 'https://crm.example.com' }}
+        run: |
+          ORIGIN="${API_ORIGIN%/}"
+          VITE_API_BASE="${ORIGIN}/api" VITE_API_BASE_URL="${ORIGIN}" npm run build
+
+      - name: Sync Capacitor Android project
+        working-directory: frontend
+        run: npx cap sync android
+
+      - name: Decode & verify persistent Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "ERROR: One or more Android signing secrets are missing!"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/blackbook-release.jks
+          keytool -list -keystore /tmp/blackbook-release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
+          echo "Persistent signing keystore verified successfully."
+
+      - name: Build signed Release APK
+        working-directory: frontend/android
+        env:
+          ANDROID_KEYSTORE_PATH: /tmp/blackbook-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_NAME: ${{ steps.ver.outputs.name }}
+          ANDROID_VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Prepare named APK files & release notes
+        id: pkg
+        env:
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          VER="${{ steps.ver.outputs.name }}"
+          APK_SRC="frontend/android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: Signed APK not found at $APK_SRC"
+            ls -la frontend/android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          cp "$APK_SRC" "BlackBook-CRM-v${VER}.apk"
+          cp "$APK_SRC" "BlackBook-CRM.apk"
+          ls -lh "BlackBook-CRM-v${VER}.apk"
+
+          NOTES="${INPUT_NOTES:-$COMMIT_MSG}"
+          {
+            echo "notes<<EOF"
+            echo "${NOTES}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish signed APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.ver.outputs.name }}"
+          VER="${{ steps.ver.outputs.name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "BlackBook-CRM-v${VER}.apk" "BlackBook-CRM.apk" --clobber
+            gh release edit "$TAG" --title "BlackBook CRM v${VER}" --notes "${{ steps.pkg.outputs.notes }}"
+          else
+            gh release create "$TAG" "BlackBook-CRM-v${VER}.apk" "BlackBook-CRM.apk" \
+              --title "BlackBook CRM v${VER}" \
+              --notes "${{ steps.pkg.outputs.notes }}"
+          fi
+
+      - name: Sync signed APK & metadata to crm.example.com
+        env:
+          CRM_ADMIN_USERNAME: ${{ secrets.CRM_ADMIN_USERNAME }}
+          CRM_ADMIN_PASSWORD: ${{ secrets.CRM_ADMIN_PASSWORD }}
+          API_ORIGIN: ${{ inputs.api_base_url || 'https://crm.example.com' }}
+          VER_NAME: ${{ steps.ver.outputs.name }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
+          REL_NOTES: ${{ steps.pkg.outputs.notes }}
+          GH_RELEASE_URL: "https://github.com/${{ github.repository }}/releases/tag/v${{ steps.ver.outputs.name }}"
+        run: |
+          if [ -z "$CRM_ADMIN_USERNAME" ] || [ -z "$CRM_ADMIN_PASSWORD" ]; then
+            echo "ERROR: CRM_ADMIN_USERNAME or CRM_ADMIN_PASSWORD secret is missing!"
+            exit 1
+          fi
+          ORIGIN="${API_ORIGIN%/}"
+
+          echo "Waiting for ${ORIGIN}/api/health to be ready..."
+          READY=0
+          for i in $(seq 1 24); do
+            if curl -fsS --connect-timeout 10 --max-time 15 "${ORIGIN}/api/health" >/dev/null 2>&1; then
+              READY=1
+              echo "Server is healthy (attempt ${i})."
+              break
+            fi
+            echo "Server not ready yet (attempt ${i}/24), retrying in 5s..."
+            sleep 5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: ${ORIGIN}/api/health did not become ready in time."
+            exit 1
+          fi
+
+          LOGIN_JSON=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 30 \
+            -X POST "${ORIGIN}/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg u "$CRM_ADMIN_USERNAME" --arg p "$CRM_ADMIN_PASSWORD" '{username:$u, password:$p}')")
+          TOKEN=$(echo "$LOGIN_JSON" | jq -r '.access_token')
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+            echo "ERROR: Failed to authenticate against ${ORIGIN}"
+            exit 1
+          fi
+
+          RESP=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 180 \
+            -X POST "${ORIGIN}/api/admin/app-release/publish" \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -F "apk=@BlackBook-CRM-v${VER_NAME}.apk;type=application/vnd.android.package-archive" \
+            -F "latest_version=${VER_NAME}" \
+            -F "version_code=${VER_CODE}" \
+            -F "release_notes=${REL_NOTES}" \
+            -F "download_url=${GH_RELEASE_URL}")
+          echo "Published to ${ORIGIN}: ${RESP}"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f /tmp/blackbook-release.jks
