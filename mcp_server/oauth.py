@@ -34,7 +34,7 @@ from starlette.routing import Route
 
 PUBLIC_BASE_URL = os.getenv("MCP_PUBLIC_BASE_URL", "https://crm.example.com").rstrip("/")
 RESOURCE_URL = f"{PUBLIC_BASE_URL}/mcp"
-CRM_LOGIN_URL = os.getenv("CRM_LOGIN_URL", "http://127.0.0.1:48291/api/auth/login").strip()
+CRM_LOGIN_URL = os.getenv("CRM_LOGIN_URL", "http://127.0.0.1:8080/api/auth/login").strip()
 
 AUTH_CODE_TTL_SECONDS = 180
 ACCESS_TOKEN_TTL_SECONDS = 3600

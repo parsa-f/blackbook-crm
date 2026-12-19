@@ -24,6 +24,8 @@ import httpx
 import psycopg
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_guard import CURRENT_CLIENT_KEY, LoopGuard, compute_client_key, make_tool_guard
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from psycopg.rows import dict_row
@@ -40,10 +42,10 @@ from oauth import OAuthStore, RESOURCE_URL, PUBLIC_BASE_URL, build_oauth_routes 
 
 MCP_SECRET_TOKEN = os.getenv("MCP_SECRET_TOKEN", "").strip()
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1").strip()
-MCP_PORT = int(os.getenv("MCP_PORT", "48295"))
+MCP_PORT = int(os.getenv("MCP_PORT", "8095"))
 PROJECT_ROOT = Path(os.getenv("CRM_PROJECT_DIR", "/opt/blackbook-crm")).resolve()
 BACKUP_SCRIPT_PATH = Path(os.getenv("BACKUP_SCRIPT_PATH", "/opt/backups/backup_blackbook.sh"))
-CRM_HEALTH_URL = os.getenv("CRM_HEALTH_URL", "http://127.0.0.1:48291/api/health").strip()
+CRM_HEALTH_URL = os.getenv("CRM_HEALTH_URL", "http://127.0.0.1:8080/api/health").strip()
 RO_DATABASE_URL = os.getenv("RO_DATABASE_URL", "").strip()
 JOBS_DIR = (RUNTIME_DIR / "jobs").resolve()
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -459,10 +461,20 @@ MUTATING_ANNOTATIONS = ToolAnnotations(
     openWorldHint=False,
 )
 
+_loop_guard = LoopGuard(
+    window_seconds=50.0,
+    max_calls=3,
+    max_error_repeats=2,
+    poll_max_calls=6,
+    poll_tools={"get_deploy_status"},
+)
+guard_tool = make_tool_guard(_loop_guard)
+
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("get_crm_overview")
 def get_crm_overview() -> dict[str, Any]:
-    """دریافت آمار کلی لایه‌های CRM (active, pool, phonebook)، پوشه‌ها، سطح، نقش و پیام‌رسان اصلی."""
+    """[BlackBook CRM] دریافت آمار کلی لایه‌های CRM (active, pool, phonebook)، پوشه‌ها، سطح، نقش و پیام‌رسان اصلی."""
     with _get_ro_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -536,16 +548,17 @@ def get_crm_overview() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("segment_customers")
 def segment_customers(
     folder_name: str = "",
     customer_grade: str = "",
     customer_role: str = "",
     preferred_channel: str = "",
-    inactive_days: int | None = None,
+    inactive_days: int = -1,
     stage: str = "",
     limit: int = 50,
 ) -> dict[str, Any]:
-    """فیلتر ترکیبی (AND) روی مشتریان بر اساس پوشه، سطح، نقش، پیام‌رسان اصلی و روزهای بی‌فعالیتی."""
+    """[BlackBook CRM] فیلتر ترکیبی (AND) روی مشتریان بر اساس پوشه، سطح، نقش، پیام‌رسان اصلی و روزهای بی‌فعالیتی."""
     safe_limit = max(1, min(int(limit or 50), 100))
     conditions: list[str] = []
     params: list[Any] = []
@@ -585,8 +598,8 @@ def segment_customers(
             conditions.append("b.preferred_channel = %s")
             params.append(ch)
 
-    if inactive_days is not None:
-        days_int = max(0, int(inactive_days))
+    if inactive_days is not None and int(inactive_days) >= 0:
+        days_int = int(inactive_days)
         conditions.append(
             "(b.wa_days_inactive >= %s OR (b.wa_days_inactive IS NULL AND b.updated_at <= NOW() - make_interval(days => %s)))"
         )
@@ -632,8 +645,9 @@ def segment_customers(
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("search_whatsapp_insights")
 def search_whatsapp_insights(keyword: str, limit: int = 30) -> dict[str, Any]:
-    """جستجوی کلیدواژه در پیام‌های واتساپ و برگرداندن تعداد تکرار و مشتریان مرتبط."""
+    """[BlackBook CRM] جستجوی کلیدواژه در پیام‌های واتساپ و برگرداندن تعداد تکرار و مشتریان مرتبط."""
     kw = (keyword or "").strip()
     if len(kw) < 2:
         raise ValueError("کلیدواژه جستجو باید حداقل ۲ کاراکتر باشد.")
@@ -694,8 +708,9 @@ def search_whatsapp_insights(keyword: str, limit: int = 30) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("get_customer_dossier")
 def get_customer_dossier(business_id: int) -> dict[str, Any]:
-    """پروفایل کامل مشتری شامل اطلاعات اصلی، پیام‌رسان‌ها، اشخاص، یادداشت‌ها و آخرین ۳۰ پیام واتساپ."""
+    """[BlackBook CRM] پروفایل کامل مشتری شامل اطلاعات اصلی، پیام‌رسان‌ها، اشخاص، یادداشت‌ها و آخرین ۳۰ پیام واتساپ."""
     bid = int(business_id)
     with _get_ro_conn() as conn:
         with conn.cursor() as cur:
@@ -800,8 +815,9 @@ def get_customer_dossier(business_id: int) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("run_readonly_sql")
 def run_readonly_sql(query: str) -> dict[str, Any]:
-    """اجرای امن کوئری SELECT فقط-خواندنی با کاربر blackbook_ro و سقف اجباری LIMIT 100."""
+    """[BlackBook CRM] اجرای امن کوئری SELECT فقط-خواندنی با کاربر blackbook_ro و سقف اجباری LIMIT 100."""
     raw = (query or "").strip()
     if raw.endswith(";"):
         raw = raw[:-1].strip()
@@ -834,8 +850,9 @@ def run_readonly_sql(query: str) -> dict[str, Any]:
 # ==================== CODE, DEPLOY & ROLLBACK TOOLS ====================
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("list_project_files")
 def list_project_files(subdir: str = "") -> dict[str, Any]:
-    """لیست فایل‌های کد پروژه داخل backend/ و frontend/."""
+    """[BlackBook CRM] لیست فایل‌های کد پروژه داخل backend/ و frontend/."""
     roots = _resolve_search_roots(subdir)
     files = [
         str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
@@ -845,8 +862,9 @@ def list_project_files(subdir: str = "") -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("search_code")
 def search_code(pattern: str, subdir: str = "") -> dict[str, Any]:
-    """جستجوی متن یا Regex در کدهای پروژه داخل backend/ و frontend/."""
+    """[BlackBook CRM] جستجوی متن یا Regex در کدهای پروژه داخل backend/ و frontend/."""
     pat = (pattern or "").strip()
     if not pat:
         raise ValueError("الگوی جستجو نمی‌تواند خالی باشد.")
@@ -877,8 +895,9 @@ def search_code(pattern: str, subdir: str = "") -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("read_file")
 def read_file(path: str, start_line: int = 1, end_line: int = 250) -> dict[str, Any]:
-    """خواندن بخش‌به‌بخش فایل مجاز در پروژه (حداکثر ۴۰۰ خط در هر درخواست)."""
+    """[BlackBook CRM] خواندن بخش‌به‌بخش فایل مجاز در پروژه (حداکثر ۴۰۰ خط در هر درخواست)."""
     target = _resolve_project_path(path, for_write=False)
     if not target.is_file():
         raise ValueError(f"فایل پیدا نشد: {path}")
@@ -901,8 +920,9 @@ def read_file(path: str, start_line: int = 1, end_line: int = 250) -> dict[str, 
 
 
 @mcp.tool(annotations=MUTATING_ANNOTATIONS)
+@guard_tool("patch_file")
 def patch_file(path: str, old_text: str, new_text: str) -> dict[str, Any]:
-    """ویرایش دقیق بخشی از فایل (فقط داخل backend/ یا frontend/)."""
+    """[BlackBook CRM] ویرایش دقیق بخشی از فایل (فقط داخل backend/ یا frontend/)."""
     target = _resolve_project_path(path, for_write=True)
     if not target.is_file():
         raise ValueError(f"فایل پیدا نشد: {path}")
@@ -926,8 +946,9 @@ def patch_file(path: str, old_text: str, new_text: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=MUTATING_ANNOTATIONS)
+@guard_tool("write_file")
 def write_file(path: str, content: str) -> dict[str, Any]:
-    """ایجاد یا بازنویسی فایل (فقط داخل backend/ یا frontend/)."""
+    """[BlackBook CRM] ایجاد یا بازنویسی فایل (فقط داخل backend/ یا frontend/)."""
     target = _resolve_project_path(path, for_write=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
@@ -939,8 +960,9 @@ def write_file(path: str, content: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("git_status_and_log")
 def git_status_and_log(limit: int = 10) -> dict[str, Any]:
-    """مشاهده وضعیت تغییرات فعلی و لیست آخرین کامیت‌های گیت پروژه."""
+    """[BlackBook CRM] مشاهده وضعیت تغییرات فعلی و لیست آخرین کامیت‌های گیت پروژه."""
     safe_limit = max(1, min(int(limit or 10), 50))
     status_proc = subprocess.run(
         ["git", "status", "--short", "--branch"],
@@ -971,8 +993,9 @@ def git_status_and_log(limit: int = 10) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=MUTATING_ANNOTATIONS)
+@guard_tool("deploy_changes")
 def deploy_changes(commit_message: str) -> dict[str, Any]:
-    """اجرای غیرهمزمان: تست سینتکس، بکاپ دیتابیس، کامیت و پوش گیت، بیلد داکر و تست سلامت."""
+    """[BlackBook CRM] اجرای غیرهمزمان: تست سینتکس، بکاپ دیتابیس، کامیت و پوش گیت، بیلد داکر و تست سلامت."""
     msg = (commit_message or "").strip()
     if len(msg) < 3 or len(msg) > 200 or "\n" in msg:
         raise ValueError("commit_message باید یک خط معتبر بین ۳ تا ۲۰۰ کاراکتر باشد.")
@@ -1001,8 +1024,9 @@ def deploy_changes(commit_message: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("get_deploy_status")
 def get_deploy_status(job_id: str) -> dict[str, Any]:
-    """بررسی وضعیت زنده یا نتیجه نهایی دیپلوی / Rollback به همراه آخرین خطوط لاگ."""
+    """[BlackBook CRM] بررسی وضعیت زنده یا نتیجه نهایی دیپلوی / Rollback به همراه آخرین خطوط لاگ."""
     meta_path, log_path = _job_paths((job_id or "").strip())
     if not meta_path.is_file():
         raise ValueError(f"Job با شناسه {job_id} پیدا نشد.")
@@ -1017,8 +1041,9 @@ def get_deploy_status(job_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=MUTATING_ANNOTATIONS)
+@guard_tool("rollback_to_commit")
 def rollback_to_commit(commit_sha: str = "HEAD~1", mode: str = "reset") -> dict[str, Any]:
-    """بازگردانی پروژه به یک کامیت قبلی (reset یا revert) و دیپلوی مجدد در پس‌زمینه."""
+    """[BlackBook CRM] بازگردانی پروژه به یک کامیت قبلی (reset یا revert) و دیپلوی مجدد در پس‌زمینه."""
     sha = (commit_sha or "HEAD~1").strip()
     if not SAFE_SHA_RE.fullmatch(sha):
         raise ValueError("فرمت commit_sha نامعتبر است.")
@@ -1064,8 +1089,9 @@ def rollback_to_commit(commit_sha: str = "HEAD~1", mode: str = "reset") -> dict[
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+@guard_tool("get_container_logs")
 def get_container_logs(service: str = "backend", lines: int = 80) -> dict[str, Any]:
-    """دریافت آخرین خطوط لاگ کانتینرهای backend، web یا db."""
+    """[BlackBook CRM] دریافت آخرین خطوط لاگ کانتینرهای backend، web یا db."""
     svc = (service or "backend").strip().lower()
     if svc not in VALID_SERVICES:
         raise ValueError(f"سرویس نامعتبر است. مقادیر مجاز: {sorted(VALID_SERVICES)}")
@@ -1150,7 +1176,13 @@ class MCPGatewayASGIMiddleware:
         if path == "/mcp/":
             scope = {**scope, "path": "/mcp"}
 
-        await self.mcp_app(scope, receive, send)
+        client_info = scope.get("client") or ("", 0)
+        client_key = compute_client_key(session_id, bearer_token, str(client_info[0]))
+        token_ctx = CURRENT_CLIENT_KEY.set(client_key)
+        try:
+            await self.mcp_app(scope, receive, send)
+        finally:
+            CURRENT_CLIENT_KEY.reset(token_ctx)
 
     async def _forward_delete_session(self, scope, receive, send):
         intercepted_status: list[int] = []
